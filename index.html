@@ -39,9 +39,9 @@ var cr=setInterval(function(){if(document.querySelector('canvas')){clearInterval
 </script>
 
 <script type="application/octet-stream" id="eag-inline-decoder" data-size="208439" data-external="eag-assets/eag-inline-decoder.bin"></script>
-<script type="application/octet-stream" id="eag-inline-wasm-br" data-size="102114385" data-external="eag-assets/eag-inline-wasm-br.bin"></script>
-<script type="application/octet-stream" id="eag-inline-mesh-wasm-br" data-size="17779164" data-external="eag-assets/eag-inline-mesh-wasm-br.bin"></script>
-<script type="application/octet-stream" id="eag-inline-server-wasm-br" data-size="42725137" data-external="eag-assets/eag-inline-server-wasm-br.bin"></script>
+<script type="application/octet-stream" id="eag-inline-wasm-br" data-size="18621655" data-external="eag-assets/eag-inline-wasm-br.bin"></script>
+<script type="application/octet-stream" id="eag-inline-mesh-wasm-br" data-size="2842492" data-external="eag-assets/eag-inline-mesh-wasm-br.bin"></script>
+<script type="application/octet-stream" id="eag-inline-server-wasm-br" data-size="9595877" data-external="eag-assets/eag-inline-server-wasm-br.bin"></script>
 <script type="application/octet-stream" id="eag-inline-assets" data-size="7039973" data-external="eag-assets/eag-inline-assets.bin"></script>
 <script type="application/octet-stream" id="eag-inline-sounds" data-size="25921893" data-external="eag-assets/eag-inline-sounds.bin"></script>
 <script type="text/javascript">
@@ -229,6 +229,9 @@ function decodePayload(id) {
   };
   window.fetch = function (input, init) {
     const url = typeof input === 'string' ? input : input && input.url || String(input);
+    console.log('[fetch override] url=' + url + ' name=' + (url.split(/[?#]/)[0].split('/').pop()));
+    // Short-circuit: let original fetch handle non-http(s) URLs (e.g. about:blank brotli wasm, blob:, data:)
+    if (url && !/^https?:/i.test(url)) return originalFetch(input, init);
     if (url.indexOf(payloadPrefix) === 0) {
       const name = url.slice(payloadPrefix.length).split(/[?#]/)[0];
       const data = name === 'assets.epk' ? sharedAssets()
@@ -238,7 +241,7 @@ function decodePayload(id) {
     }
     const name = url.split(/[?#]/)[0].split('/').pop();
     if (!wasmIds[name]) return originalFetch(input, init);
-    if (!wasmCache.has(name)) wasmCache.set(name, decodePayload(wasmIds[name]));
+    if (!wasmCache.has(name)) wasmCache.set(name, decodePayload(wasmIds[name]).then(decompress));
     return wasmCache.get(name).then(raw => new Response(raw, {headers:{'Content-Type':'application/wasm'}}));
   };
   window.__eagReleaseInlineWasm = function (name) {
