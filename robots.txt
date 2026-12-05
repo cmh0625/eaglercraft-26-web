@@ -1,0 +1,13 @@
+# 禁止所有搜索引擎索引
+User-agent: *
+Disallow: /
+
+# 也明确禁止所有主要爬虫
+User-agent: Googlebot
+Disallow: /
+User-agent: Bingbot
+Disallow: /
+User-agent: Baiduspider
+Disallow: /
+User-agent: Yandex
+Disallow: /

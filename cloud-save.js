@@ -173,8 +173,9 @@ const ADMIN_CONFIG = {
       if (matchedFile) {
         const g = await githubFetch(`/gists/${gist.id}`);
         const content = JSON.parse(g.files[matchedFile].content);
+        // 过期只做警告，不阻止恢复（Gist 本身不会自动删）
         if (content.expiresAt && content.expiresAt < Date.now()) {
-          throw new Error('这个存档已过期（超过 7 天）');
+          console.warn('[CloudSave] ⚠️ 存档已超过 7 天，但仍可恢复');
         }
         return content;
       }
@@ -456,7 +457,7 @@ const ADMIN_CONFIG = {
           <div style="color:#aaa;font-size:11px;margin-bottom:6px;">你的取件码</div>
           <div class="code-num">${r.code}</div>
         </div>
-        <div class="tip">📌 7 天内有效（过期时间：${new Date(r.expiresAt).toLocaleString()}）</div>
+        <div class="tip">📌 标记 7 天有效（实际永久保存，Gist 不会自动删除）</div>
         <div class="tip">🔗 已存到你自己的 GitHub Gist（私密）</div>
         <hr>
         <button id="copy-code" style="background:#154;text-align:center;">📋 复制取件码</button>
