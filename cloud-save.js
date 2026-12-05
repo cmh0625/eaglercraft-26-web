@@ -1,18 +1,21 @@
 // ============================================================
-//  Eaglercraft 云存档系统 v3 — 网盘风格
-//  公开功能：本地存档管理、文件导入/导出
-//  解锁功能（Shift×3 或页面底部小锁）：
-//    - 上传存档到 GitHub Gist → 生成 6 位取件码 + 7 天有效期
-//    - 用取件码恢复存档
-//    - 完整云端备份/恢复
+//  Eaglercraft 云存档系统 v4 — 网盘风格
+//  触发方式：Ctrl+Shift+M（管理员解锁后能用所有功能）
+//  上传存档：除了解锁管理员外，还要输入简单的"分享密码"
+//  下载存档：管理员解锁后能用
 // ============================================================
 
-// ⚠️ 把 setup.html 生成的配置贴到这里（留空则云功能不可用）
+// ⚠️ 把 setup.html 生成的配置贴到这里
 const ADMIN_CONFIG = {
-  ADMIN_PASSWORD_HASH: '',
-  ENCRYPTED_TOKEN: '',
-  GIST_OWNER: 'cmh0625',      // 你的 GitHub 用户名
+  ADMIN_PASSWORD_HASH: '20cf7d14947f64984c98ebf424aedf6aeafb3fb6220ff201a3e00b9ec9d0bd82a',
+  ENCRYPTED_TOKEN: '/dA/2QPf4Sn2RW1kdxDpISAyFBhzNiK2U1L+TXcorsoXcpE8G3MxzoNmv2YWpujiEI4FMBGryLITNCG10dnqa3F4HY=',
+  GIST_ID: 'autocreate',
+  GIST_OWNER: 'cmh0625',
   DB_NAME: 'eaglercraft-worlds',
+
+  // 上传存档时需要的第二道密码（给信任的好友用）
+  // 默认空 = 和管理员密码相同；或者设置一个更简单的独立密码
+  SHARE_PASSWORD: '',
 };
 
 (function () {
@@ -23,7 +26,6 @@ const ADMIN_CONFIG = {
   let adminUnlocked = false;
   const SESSION_KEY = 'eaglerAdminAuth';
   const STORE_NAME = 'worlds';
-  const EXPIRE_MS = 7 * 24 * 60 * 60 * 1000;  // 7 天有效期
 
   // ---------- 加密工具 ----------
   async function sha256(str) {
@@ -31,7 +33,7 @@ const ADMIN_CONFIG = {
     return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
   }
   async function deriveKey(pwd) {
-    const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(pwd), { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+    const mat = await crypto.subtle.importKey('raw', new TextEncoder().encode(pwd), { name: 'PBKDF2' }, false, ['deriveKey']);
     return crypto.subtle.deriveKey({
       name: 'PBKDF2', salt: new TextEncoder().encode('eaglercraft-cloud-save-salt-v1'),
       iterations: 100000, hash: 'SHA-256'
@@ -49,12 +51,25 @@ const ADMIN_CONFIG = {
     return new TextDecoder().decode(dec);
   }
 
-  async function tryUnlock(pwd) {
+  // ---------- 管理员/分享密码验证 ----------
+  async function tryUnlockAdmin(pwd) {
     const hash = await sha256(pwd);
-    if (hash !== ADMIN_CONFIG.ADMIN_PASSWORD_HASH) throw new Error('密码错误');
+    if (hash !== ADMIN_CONFIG.ADMIN_PASSWORD_HASH) throw new Error('管理员密码错误');
     adminUnlocked = true;
     try { decryptedToken = await decryptToken(pwd); } catch (e) { decryptedToken = null; }
     sessionStorage.setItem(SESSION_KEY, '1');
+  }
+  async function checkSharePassword(pwd) {
+    const required = ADMIN_CONFIG.SHARE_PASSWORD || ADMIN_CONFIG.ADMIN_PASSWORD_HASH;
+    if (ADMIN_CONFIG.SHARE_PASSWORD) {
+      // 用 SHARE_PASSWORD 明文（因为它是简单密码）
+      const hash = await sha256(pwd);
+      if (hash !== await sha256(ADMIN_CONFIG.SHARE_PASSWORD)) throw new Error('分享密码错误');
+    } else {
+      // 没设置分享密码，管理员密码也行
+      const hash = await sha256(pwd);
+      if (hash !== ADMIN_CONFIG.ADMIN_PASSWORD_HASH) throw new Error('密码错误');
+    }
   }
   function lock() { adminUnlocked = false; decryptedToken = null; sessionStorage.removeItem(SESSION_KEY); }
   function canUseCloud() { return adminUnlocked && !!decryptedToken; }
@@ -101,7 +116,7 @@ const ADMIN_CONFIG = {
 
   // ---------- GitHub Gist API ----------
   async function githubFetch(path, opts = {}) {
-    if (!decryptedToken) throw new Error('未解锁');
+    if (!decryptedToken) throw new Error('请先解锁管理员密码');
     const res = await fetch('https://api.github.com' + path, {
       ...opts,
       headers: {
@@ -121,36 +136,30 @@ const ADMIN_CONFIG = {
   }
 
   function genShareCode() {
-    // 生成 6 位数字取件码，避开容易混淆的 0/O/1/I
     const chars = '23456789';
     let code = '';
     for (let i = 0; i < 6; i++) code += chars[Math.floor(Math.random() * chars.length)];
     return code;
   }
 
-  // 上传存档到 Gist，返回 {code, url, expiresAt}
   async function uploadToCloud(world) {
     if (!canUseCloud()) throw new Error('请先解锁管理员密码');
     const code = genShareCode();
-    const expiresAt = Date.now() + EXPIRE_MS;
-    const payload = {
-      world, code, expiresAt, createdAt: Date.now()
-    };
+    const payload = { world, code, createdAt: Date.now() };
     const filename = `save-${code}-${Date.now()}.json`;
     const gist = await githubFetch('/gists', {
       method: 'POST',
       body: JSON.stringify({
-        description: `Eaglercraft 存档 [${code}] 过期:${new Date(expiresAt).toISOString().slice(0,10)}`,
+        description: `Eaglercraft 存档 [${code}]`,
         public: false,
         files: { [filename]: { content: JSON.stringify(payload) } }
       })
     });
-    return { code, url: gist.html_url, expiresAt, gistId: gist.id };
+    return { code, url: gist.html_url, gistId: gist.id };
   }
 
-  // 列出我所有的存档 Gists
   async function listMyGists() {
-    if (!canUseCloud()) throw new Error('请先解锁');
+    if (!canUseCloud()) throw new Error('请先解锁管理员密码');
     const all = [];
     let page = 1;
     while (true) {
@@ -163,21 +172,15 @@ const ADMIN_CONFIG = {
     return all;
   }
 
-  // 用取件码恢复存档
   async function recoverByCode(code) {
-    if (!canUseCloud()) throw new Error('请先解锁');
+    if (!canUseCloud()) throw new Error('请先解锁管理员密码');
     const gists = await listMyGists();
     const filenameMatch = new RegExp(`save-${code}-.*\\.json$`);
     for (const gist of gists) {
       const matchedFile = Object.keys(gist.files).find(f => filenameMatch.test(f));
       if (matchedFile) {
         const g = await githubFetch(`/gists/${gist.id}`);
-        const content = JSON.parse(g.files[matchedFile].content);
-        // 过期只做警告，不阻止恢复（Gist 本身不会自动删）
-        if (content.expiresAt && content.expiresAt < Date.now()) {
-          console.warn('[CloudSave] ⚠️ 存档已超过 7 天，但仍可恢复');
-        }
-        return content;
+        return JSON.parse(g.files[matchedFile].content);
       }
     }
     throw new Error('取件码不存在或已失效');
@@ -185,24 +188,6 @@ const ADMIN_CONFIG = {
 
   async function deleteGist(id) {
     return githubFetch(`/gists/${id}`, { method: 'DELETE' });
-  }
-
-  // 清理过期的 Gists
-  async function cleanupExpired() {
-    const gists = await listMyGists();
-    let removed = 0;
-    for (const gist of gists) {
-      const f = Object.keys(gist.files)[0];
-      try {
-        const g = await githubFetch(`/gists/${gist.id}`);
-        const content = JSON.parse(g.files[f].content);
-        if (content.expiresAt && content.expiresAt < Date.now()) {
-          await deleteGist(gist.id);
-          removed++;
-        }
-      } catch (e) {}
-    }
-    return removed;
   }
 
   // ---------- 导出/导入文件 ----------
@@ -248,7 +233,7 @@ const ADMIN_CONFIG = {
     } catch (e) {}
   }
 
-  // ---------- UI ----------
+  // ---------- UI 面板 ----------
   function buildMainPanel() {
     const panel = document.createElement('div');
     panel.id = 'cloud-save-panel';
@@ -263,8 +248,8 @@ const ADMIN_CONFIG = {
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:14px;">
         <strong style="color:#9cf;font-size:15px;">☁️ 存档中心</strong>
         <div style="display:flex;gap:6px;">
-          <button id="cs-lock-btn" style="display:${ADMIN_CONFIG.ADMIN_PASSWORD_HASH ? 'inline-block' : 'none'};background:#344;border:none;color:#aaa;padding:4px 10px;cursor:pointer;border-radius:4px;font-size:11px;" title="${canUseCloud() ? '管理员已解锁（点此锁定）' : '管理员登录（解锁云功能）'}">
-            ${canUseCloud() ? '🔓 已解锁' : '🔒 管理员'}
+          <button id="cs-lock-btn" style="display:${ADMIN_CONFIG.ADMIN_PASSWORD_HASH ? 'inline-block' : 'none'};background:#344;border:none;color:${canUseCloud() ? '#2f8' : '#aaa'};padding:4px 10px;cursor:pointer;border-radius:4px;font-size:11px;">
+            ${canUseCloud() ? '🔓' : '🔒'}
           </button>
           <button id="cs-close" style="background:#555;border:none;color:#eee;padding:2px 10px;cursor:pointer;border-radius:4px;font-size:14px;">×</button>
         </div>
@@ -281,8 +266,6 @@ const ADMIN_CONFIG = {
       #cloud-save-panel button:hover { background:#333; }
       #cloud-save-panel button.cloud { background:#154; }
       #cloud-save-panel button.cloud:hover { background:#175; }
-      #cloud-save-panel button.warn { background:#533; }
-      #cloud-save-panel button.warn:hover { background:#744; }
       #cloud-save-panel hr { border:none;border-top:1px solid #333;margin:12px 0;}
       #cloud-save-panel input { width:100%;padding:8px;background:#111;border:1px solid #444;color:#eee;border-radius:5px;font-family:monospace;font-size:13px;box-sizing:border-box;}
       #cloud-save-panel .code-box { background:#0a0a0a;border:2px dashed #2a6;border-radius:8px;padding:20px;text-align:center;margin:10px 0;}
@@ -298,7 +281,7 @@ const ADMIN_CONFIG = {
       importFromFile(f).then(n => { setStatus(`✅ 已导入 ${n} 个存档`); refreshLocalList(); }).catch(err => setStatus('❌ ' + err.message));
     };
     document.getElementById('cs-lock-btn').onclick = () => {
-      if (canUseCloud()) { lock(); setStatus('🔒 已锁定，云功能不可用'); renderCloudSection(); }
+      if (canUseCloud()) { lock(); setStatus('🔒 已锁定'); renderBody(); }
       else showAuthBox();
     };
 
@@ -315,15 +298,15 @@ const ADMIN_CONFIG = {
     authArea.style.display = 'block';
     authArea.innerHTML = `
       <div style="background:#1a1a1a;border:1px solid #333;padding:14px;border-radius:6px;margin-bottom:12px;">
-        <div style="color:#aaa;font-size:12px;margin-bottom:8px;">🔑 输入管理员密码以解锁云上传/恢复功能：</div>
-        <input id="cs-pwd" type="password" placeholder="管理员密码" style="margin-bottom:8px;">
-        <button id="cs-unlock" style="background:#2a6;border:none;color:#fff;padding:8px;cursor:pointer;border-radius:5px;text-align:center;">🔓 解锁</button>
+        <div style="color:#aaa;font-size:12px;margin-bottom:8px;">🔑 管理员密码解锁：</div>
+        <input id="cs-pwd" type="password" placeholder="管理员密码">
+        <button id="cs-unlock" style="background:#2a6;border:none;color:#fff;padding:8px;cursor:pointer;border-radius:5px;text-align:center;margin-top:8px;">🔓 解锁</button>
       </div>
     `;
     document.getElementById('cs-unlock').onclick = async () => {
       const pwd = document.getElementById('cs-pwd').value;
       setStatus('⏳ 验证中...');
-      try { await tryUnlock(pwd); setStatus('✅ 已解锁'); authArea.style.display = 'none'; renderBody(); }
+      try { await tryUnlockAdmin(pwd); setStatus('✅ 已解锁'); authArea.style.display = 'none'; renderBody(); }
       catch (e) { setStatus('❌ ' + e.message); }
     };
     document.getElementById('cs-pwd').addEventListener('keydown', e => { if (e.key === 'Enter') document.getElementById('cs-unlock').click(); });
@@ -334,43 +317,36 @@ const ADMIN_CONFIG = {
     const body = document.getElementById('cs-body');
     body.innerHTML = `
       <div id="cs-status" style="font-size:11px;color:#aaa;margin-bottom:10px;">加载中...</div>
-      
       ${canUseCloud() ? `
       <div style="background:#0e1a12;border:1px solid #1f4;margin-bottom:12px;border-radius:6px;padding:12px;">
-        <div style="color:#2f8;font-size:12px;margin-bottom:10px;">☁️ 云端存储（已解锁）</div>
+        <div style="color:#2f8;font-size:12px;margin-bottom:10px;">☁️ 云端存储</div>
         <div style="display:flex;gap:8px;">
           <button data-cmd="cloud-upload" class="cloud" style="flex:1;">⬆️ 上传存档</button>
           <button data-cmd="cloud-recover" class="cloud" style="flex:1;">🔑 凭码恢复</button>
         </div>
         <div style="display:flex;gap:8px;margin-top:8px;">
           <button data-cmd="cloud-list" style="flex:1;">📋 我的云存档</button>
-          <button data-cmd="cloud-cleanup" style="flex:1;">🧹 清理过期</button>
         </div>
       </div>
       ` : `
       <div style="background:#1a1a1a;border:1px solid #333;border-radius:6px;padding:12px;margin-bottom:12px;">
-        <div style="color:#aaa;font-size:12px;margin-bottom:6px;">☁️ 云端存储</div>
-        <div style="color:#777;font-size:11px;">管理员解锁后可使用上传/恢复功能</div>
+        <div style="color:#777;font-size:11px;">🔒 云功能锁定中（Ctrl+Shift+M 解锁）</div>
       </div>
       `}
-
       <hr>
-      <div style="color:#aaa;font-size:12px;margin-bottom:8px;">📁 本地存档（自动保存在你的浏览器里）</div>
+      <div style="color:#aaa;font-size:12px;margin-bottom:8px;">📁 本地存档</div>
       <div style="display:flex;gap:8px;margin-bottom:10px;">
         <button data-cmd="export-file" style="flex:1;">📤 导出为文件</button>
         <button data-cmd="import-file" style="flex:1;">📥 从文件导入</button>
       </div>
       <div id="cs-local-list" style="max-height:200px;overflow-y:auto;"></div>
     `;
-
-    // 事件委托
     body.onclick = e => {
       const btn = e.target.closest('button[data-cmd]');
       if (!btn) return;
       const cmd = btn.dataset.cmd;
       handleCmd(cmd);
     };
-
     refreshLocalList();
   }
 
@@ -398,16 +374,28 @@ const ADMIN_CONFIG = {
         btn.onclick = () => { if (confirm('删除这个存档？')) { deleteWorld(btn.dataset.del).then(refreshLocalList); } };
       });
       listEl.querySelectorAll('button[data-send]').forEach(btn => {
-        btn.onclick = async () => {
-          setStatus('⏳ 上传中...');
+        btn.onclick = () => {
           const world = worlds.find(w => w.id === btn.dataset.send);
-          try {
-            const r = await uploadToCloud(world);
-            showUploadResult(r, world);
-          } catch (e) { setStatus('❌ ' + e.message); }
+          showSharePasswordThenUpload(world);
         };
       });
     }).catch(e => setStatus('❌ ' + e.message));
+  }
+
+  // 上传前要过分享密码
+  async function showSharePasswordThenUpload(world) {
+    try {
+      // 如果设置了独立的分享密码，需要再输一次
+      if (ADMIN_CONFIG.SHARE_PASSWORD) {
+        const pwd = prompt('输入分享密码（给信任的好友用的那个）：');
+        if (!pwd) return;
+        setStatus('⏳ 验证分享密码...');
+        await checkSharePassword(pwd);
+      }
+      setStatus('⏳ 上传中...');
+      const r = await uploadToCloud(world);
+      showUploadResult(r, world);
+    } catch (e) { setStatus('❌ ' + e.message); }
   }
 
   function handleCmd(cmd) {
@@ -416,10 +404,6 @@ const ADMIN_CONFIG = {
     else if (cmd === 'cloud-upload') showUploadDialog();
     else if (cmd === 'cloud-recover') showRecoverDialog();
     else if (cmd === 'cloud-list') showMyCloudList();
-    else if (cmd === 'cloud-cleanup') {
-      setStatus('⏳ 清理过期...');
-      cleanupExpired().then(n => setStatus(n > 0 ? `✅ 已清理 ${n} 个过期存档` : 'ℹ️ 没有过期的存档')).catch(e => setStatus('❌ ' + e.message));
-    }
   }
 
   function showUploadDialog() {
@@ -432,17 +416,12 @@ const ADMIN_CONFIG = {
         (async () => {
           for (const w of worlds) {
             setStatus(`⏳ 上传 ${w.name}...`);
-            try { await uploadToCloud(w); } catch (e) { console.warn(e); }
+            try { await showSharePasswordThenUpload(w); } catch (e) {}
           }
-          setStatus('✅ 全部上传完成（每个都会生成独立的取件码）');
-          showMyCloudList();
         })();
       } else {
         const idx = parseInt(sel) - 1;
-        if (idx >= 0 && idx < worlds.length) {
-          setStatus('⏳ 上传中...');
-          uploadToCloud(worlds[idx]).then(r => showUploadResult(r, worlds[idx])).catch(e => setStatus('❌ ' + e.message));
-        } else alert('无效编号');
+        if (idx >= 0 && idx < worlds.length) showSharePasswordThenUpload(worlds[idx]);
       }
     });
   }
@@ -453,25 +432,24 @@ const ADMIN_CONFIG = {
       <div style="background:#0e1a12;border:1px solid #1f4;border-radius:10px;padding:20px;text-align:center;">
         <div style="color:#2f8;font-size:12px;margin-bottom:8px;">✅ 上传成功</div>
         <div style="color:#aaa;font-size:12px;margin-bottom:12px;">${world.name}</div>
-        <div class="code-box">
+        <div style="background:#0a0a0a;border:2px dashed #2a6;border-radius:8px;padding:20px;text-align:center;margin:10px 0;">
           <div style="color:#aaa;font-size:11px;margin-bottom:6px;">你的取件码</div>
-          <div class="code-num">${r.code}</div>
+          <div style="font-size:36px;letter-spacing:8px;color:#2f8;font-weight:bold;">${r.code}</div>
         </div>
-        <div class="tip">📌 标记 7 天有效（实际永久保存，Gist 不会自动删除）</div>
-        <div class="tip">🔗 已存到你自己的 GitHub Gist（私密）</div>
+        <div style="color:#666;font-size:11px;margin-top:6px;">📌 永久保存，Gist 不会自动删除</div>
         <hr>
-        <button id="copy-code" style="background:#154;text-align:center;">📋 复制取件码</button>
-        <button id="back-to-main" style="margin-top:6px;">← 返回</button>
+        <button id="copy-code" style="background:#154;text-align:center;margin-top:6px;">📋 复制取件码</button>
+        <button id="back-main" style="margin-top:6px;">← 返回</button>
       </div>
     `;
     document.getElementById('copy-code').onclick = () => {
       navigator.clipboard.writeText(r.code).then(() => {
         const btn = document.getElementById('copy-code');
-        btn.textContent = '✅ 已复制';
-        setTimeout(() => btn.textContent = '📋 复制取件码', 2000);
+        const old = btn.textContent; btn.textContent = '✅ 已复制';
+        setTimeout(() => btn.textContent = old, 2000);
       });
     };
-    document.getElementById('back-to-main').onclick = renderBody;
+    document.getElementById('back-main').onclick = renderBody;
   }
 
   function showRecoverDialog() {
@@ -479,7 +457,7 @@ const ADMIN_CONFIG = {
     body.innerHTML = `
       <div style="background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:16px;text-align:center;">
         <div style="color:#9cf;font-size:13px;margin-bottom:10px;">🔑 凭取件码恢复存档</div>
-        <input id="cs-code-input" placeholder="6 位取件码（如 739214）" style="text-align:center;letter-spacing:6px;font-size:18px;padding:12px;">
+        <input id="cs-code-input" placeholder="6 位取件码" style="text-align:center;letter-spacing:6px;font-size:18px;padding:12px;">
         <button id="cs-do-recover" style="background:#2a6;text-align:center;margin-top:10px;">⬇️ 恢复存档</button>
         <div id="cs-recover-result" style="margin-top:10px;font-size:12px;"></div>
       </div>
@@ -491,7 +469,7 @@ const ADMIN_CONFIG = {
       try {
         const saved = await recoverByCode(code);
         await saveWorld(saved.world);
-        document.getElementById('cs-recover-result').innerHTML = `<span style="color:#2f8;">✅ 已恢复：${saved.world.name}（创建于 ${new Date(saved.createdAt).toLocaleString()}）</span>`;
+        document.getElementById('cs-recover-result').innerHTML = `<span style="color:#2f8;">✅ 已恢复：${saved.world.name}</span>`;
         setTimeout(renderBody, 1500);
       } catch (e) {
         document.getElementById('cs-recover-result').innerHTML = `<span style="color:#f66;">❌ ${e.message}</span>`;
@@ -527,9 +505,7 @@ const ADMIN_CONFIG = {
       `;
       body.querySelectorAll('button[data-gist]').forEach(btn => {
         btn.onclick = () => {
-          if (confirm('删除这个云端存档？')) {
-            deleteGist(btn.dataset.gist).then(() => showMyCloudList()).catch(e => alert(e.message));
-          }
+          if (confirm('删除这个云端存档？')) { deleteGist(btn.dataset.gist).then(() => showMyCloudList()).catch(e => alert(e.message)); }
         };
       });
       document.getElementById('cs-back').onclick = renderBody;
@@ -538,20 +514,14 @@ const ADMIN_CONFIG = {
 
   // ---------- 触发 ----------
   function setupTriggers() {
-    let shiftCount = 0, lastShift = 0;
     document.addEventListener('keydown', e => {
-      if (e.key === 'Shift') {
-        const now = Date.now();
-        if (now - lastShift < 800) shiftCount++; else shiftCount = 1;
-        lastShift = now;
-        if (shiftCount >= 3) { showOrToggle(); shiftCount = 0; }
+      // Ctrl+Shift+M 打开/关闭面板（唯一触发方式）
+      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') {
+        e.preventDefault();
+        const existing = document.getElementById('cloud-save-panel');
+        if (existing) existing.remove(); else buildMainPanel();
       }
-      if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === 'm') { e.preventDefault(); showOrToggle(); }
     });
-  }
-  function showOrToggle() {
-    const existing = document.getElementById('cloud-save-panel');
-    if (existing) existing.remove(); else buildMainPanel();
   }
 
   // ---------- 启动 ----------
@@ -559,9 +529,9 @@ const ADMIN_CONFIG = {
     openDB().then(() => {
       hookGameStorage();
       setupTriggers();
-      console.log('[CloudSave v3] 连按 Shift×3 或 Ctrl+Shift+M 打开存档中心');
+      console.log('[CloudSave v4] Ctrl+Shift+M 打开存档中心');
       if (!ADMIN_CONFIG.ADMIN_PASSWORD_HASH) {
-        console.warn('[CloudSave] ⚠️ 云同步未配置！用 setup.html 生成配置贴到 cloud-save.js 顶部');
+        console.warn('[CloudSave] ⚠️ 管理员密码未配置！用 setup.html 生成配置贴到 cloud-save.js 顶部');
       }
     }).catch(e => console.error('[CloudSave] 启动失败:', e));
   }
