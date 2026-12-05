@@ -135,13 +135,36 @@ const SHARE_PASSWORD = 'eagle26';  // ← 改成你想要的短密码
 
   // ---------- 好友层：分享密码解锁后 ----------
   // 好友层也能上传下载 — 但只能通过取件码恢复，不能看管理员列表
-  async function uploadByFriend(world) {
-    // 好友上传时，需要有解密的 token — 但好友层没有管理员 token
-    // 所以好友层实际上也需要 unlockAdmin 来获取 token
-    // 设计：好友层可以上传下载，但每次都要通过管理员解锁 token
+  // ---------- 好友层：上传带密码 ----------
+  // 上传时好友自己设密码 → 存档数据用密码 AES-GCM 加密
+  // 下载时输入同一个密码才能解密
+  async function encryptWithPassword(data, pwd) {
+    const key = await deriveKey(pwd);
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const encrypted = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, new TextEncoder().encode(data));
+    const combined = new Uint8Array(iv.length + encrypted.byteLength);
+    combined.set(iv, 0); combined.set(new Uint8Array(encrypted), iv.length);
+    let binary = '';
+    combined.forEach(b => binary += String.fromCharCode(b));
+    return btoa(binary);
+  }
+  async function decryptWithPassword(b64, pwd) {
+    const key = await deriveKey(pwd);
+    const raw = atob(b64);
+    const bytes = new Uint8Array(raw.length);
+    for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+    const iv = bytes.slice(0, 12);
+    const ciphertext = bytes.slice(12);
+    const dec = await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, key, ciphertext);
+    return new TextDecoder().decode(dec);
+  }
+
+  async function uploadByFriend(world, sharePwd) {
     if (!canUseFullCloud()) throw new Error('请先由管理员解锁 Token');
     const code = genShareCode();
-    const payload = { world, code, createdAt: Date.now() };
+    const worldJson = JSON.stringify(world);
+    const encryptedWorld = await encryptWithPassword(worldJson, sharePwd);
+    const payload = { encrypted: true, world: encryptedWorld, code, createdAt: Date.now() };
     const filename = `save-${code}-${Date.now()}.json`;
     const gist = await githubFetch('/gists', {
       method: 'POST',
@@ -153,16 +176,20 @@ const SHARE_PASSWORD = 'eagle26';  // ← 改成你想要的短密码
     });
     return { code, url: gist.html_url, gistId: gist.id };
   }
-  async function recoverByCode(code) {
+  async function recoverByCode(code, sharePwd) {
     if (!canUseFullCloud()) throw new Error('请先由管理员解锁 Token');
-    // 遍历 gists 找匹配
     const gists = await githubFetch(`/users/${ADMIN_CONFIG.GIST_OWNER}/gists?per_page=100`);
     const filenameMatch = new RegExp(`save-${code}-.*\\.json$`);
     for (const gist of gists) {
       const matchedFile = Object.keys(gist.files).find(f => filenameMatch.test(f));
       if (matchedFile) {
         const g = await githubFetch(`/gists/${gist.id}`);
-        return JSON.parse(g.files[matchedFile].content);
+        const payload = JSON.parse(g.files[matchedFile].content);
+        if (payload.encrypted) {
+          const json = await decryptWithPassword(payload.world, sharePwd);
+          payload.world = JSON.parse(json);
+        }
+        return payload;
       }
     }
     throw new Error('取件码不存在');
@@ -409,12 +436,16 @@ const SHARE_PASSWORD = 'eagle26';  // ← 改成你想要的短密码
       const sel = prompt(`选择要上传的存档：\n${worlds.map((w,i)=>i+1+'. '+w.name).join('\n')}\n\n输入编号：`);
       if (!sel) return;
       const idx = parseInt(sel)-1;
-      if (idx>=0 && idx<worlds.length) doUpload(worlds[idx]);
+      if (idx>=0 && idx<worlds.length) {
+        const pwd = prompt('给这个存档设一个取件密码（下载时需要输入相同密码）：');
+        if (!pwd) return;
+        doUpload(worlds[idx], pwd);
+      }
     });
   }
-  function doUpload(world) {
+  function doUpload(world, pwd) {
     setStatus('⏳ 上传中...');
-    uploadByFriend(world).then(r => {
+    uploadByFriend(world, pwd).then(r => {
       const body = document.getElementById('cs-body');
       body.innerHTML = `
         <div style="background:#0e1a12;border:1px solid #1f4;border-radius:10px;padding:20px;text-align:center">
@@ -423,11 +454,15 @@ const SHARE_PASSWORD = 'eagle26';  // ← 改成你想要的短密码
             <div style="color:#aaa;font-size:11px;margin-bottom:6px">取件码</div>
             <div style="font-size:36px;letter-spacing:8px;color:#2f8;font-weight:bold">${r.code}</div>
           </div>
+          <div style="background:#222;border-radius:6px;padding:10px;margin:10px 0;font-size:11px;color:#f96">
+            🔐 取件密码：<strong style="color:#fc6">${pwd}</strong><br>
+            下载时需要同时输入取件码 <strong>和</strong> 这个密码
+          </div>
           <button id="copy-code" style="text-align:center">📋 复制取件码</button>
           <button id="back" style="margin-top:8px;text-align:center">← 返回</button>
         </div>
       `;
-      body.querySelector('#copy-code').onclick = () => navigator.clipboard.writeText(r.code).then(() => setStatus('✅ 已复制'));
+      body.querySelector('#copy-code').onclick = () => navigator.clipboard.writeText(r.code + ' / 密码: ' + pwd).then(() => setStatus('✅ 已复制（含密码）'));
       body.querySelector('#back').onclick = renderBody;
     }).catch(e => setStatus('❌ ' + e.message));
   }
@@ -437,13 +472,21 @@ const SHARE_PASSWORD = 'eagle26';  // ← 改成你想要的短密码
     const code = prompt('输入 6 位取件码：');
     if (!code) return;
     if (!/^\d{6}$/.test(code)) { alert('格式错误：6 位数字'); return; }
-    setStatus('⏳ 查找中...');
-    recoverByCode(code).then(saved => {
+    const pwd = prompt('输入这个存档的取件密码：');
+    if (!pwd) return;
+    setStatus('⏳ 查找并解密中...');
+    recoverByCode(code, pwd).then(saved => {
       saveWorld(saved.world).then(() => {
         alert('✅ 已恢复：' + saved.world.name);
         renderBody();
       });
-    }).catch(e => setStatus('❌ ' + e.message));
+    }).catch(e => {
+      if (e.message.includes('decrypt') || e.message.includes('Ciphertext')) {
+        setStatus('❌ 取件密码错误！');
+      } else {
+        setStatus('❌ ' + e.message);
+      }
+    });
   }
 
   function showAdminList() {
